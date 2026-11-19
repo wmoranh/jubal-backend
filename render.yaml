@@ -1,0 +1,40 @@
+# Render Blueprint para Jubal backend
+# Render lee este archivo al hacer "New → Blueprint" y conecta un repo de GitHub.
+# Docs: https://render.com/docs/blueprint-spec
+#
+# Qué hace:
+# 1. Crea un Web Service gratuito (free tier: 512 MB RAM, se duerme tras 15 min idle).
+# 2. Instala las dependencias de requirements.txt.
+# 3. Arranca uvicorn apuntando al objeto `app` de app.py en el puerto $PORT.
+#
+# Notas:
+# - Render inyecta automáticamente la variable PORT (normalmente 10000).
+#   app.py la lee con os.environ.get("PORT", "7860").
+# - JUBAL_TOKEN se define como Environment Variable (NO es un Dockerfile secret):
+#   Render → Dashboard → tu servicio → Environment → Add → JUBAL_TOKEN = <tu token>.
+# - El plan "free" se duerme; la primera petición tras idle tarda ~30s en despertar.
+
+services:
+  - type: web
+    name: jubal-backend
+    runtime: python
+    plan: free
+    region: oregon  # también: frankfurt, ohio, singapore, ohio
+    branch: main
+    rootDir: .
+    # Si subes TODO el repo (con jubal-backend/ como subcarpeta), pon rootDir: jubal-backend
+    # Si subes SOLO el contenido de jubal-backend/ a la raíz del repo, deja rootDir: .
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      # Token de acceso — Render te pedirá el valor al crear el servicio.
+      # Déjalo vacío aquí y créalo desde el dashboard (Environment → Add).
+      - key: JUBAL_TOKEN
+        sync: false
+      - key: PYTHON_VERSION
+        value: "3.12.0"
+      # Opcional: limitar resultados por búsqueda (por defecto 40)
+      - key: MAX_RESULTS
+        value: "40"
