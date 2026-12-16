@@ -1,63 +1,58 @@
 """
-Jubal backend — FastAPI + Gradio para Hugging Face Spaces (SDK docker).
+Jubal backend — FastAPI para Render / Hugging Face Spaces.
 
-Mantiene exactamente el mismo contrato JSON que el backend Node.js original,
-así que Jubal.html no necesita ningún cambio.
-
-Arquitectura (patrón canónico de la doc de Gradio, SDK docker):
-  - Se crea una FastAPI propia y se le añaden las rutas /api/*.
-  - Se construye una `gr.Blocks()` con UI mínima (estado + demo de búsqueda).
-  - Se monta la UI Gradio dentro de la FastAPI con
-    `gr.mount_gradio_app(app, demo, path="/")`. Gradio sirve "/" y la FastAPI
-    sirve "/api/*" en el mismo proceso y puerto.
-  - El Dockerfile arranca `uvicorn app:app --port 7860`. El supervisor de
-    Docker Spaces solo comprueba que el puerto 7860 responda HTTP.
-
-Por qué Docker SDK y no Gradio SDK:
-  - El SDK Gradio de HF Spaces impone `gradio==5.0.0` y un supervisor que mata
-    el proceso si no se ajusta exactamente a su ciclo de vida esperado
-    (demo.launch() + SSR mode). Eso entraba en conflicto con montar rutas
-    FastAPI personalizadas en /api/* ("Stopping Node.js server...").
-  - Docker SDK deja el control al usuario: uvicorn arranca y bloquea, sin
-    supervisors intrusivos. Es gratis en hardware CPU Basic.
+Mantiene el mismo contrato JSON de siempre (Jubal.html usa los mismos endpoints).
 
 Endpoints:
-  GET /                            → UI Gradio (estado del backend)
+  GET /                            → página de estado (sin buscador)
   GET /api/health                  → estado del servidor (público)
-  GET /api/search?q=...            → resultados de canciones (token)
-  GET /api/search-playlists?q=... → resultados de listas (token)
-  GET /api/playlist/:id            → pistas de una lista (token)
+  GET /api/search?q=...            → resultados de canciones   (requiere login)
+  GET /api/search-playlists?q=... → resultados de listas      (requiere login)
+  GET /api/playlist/:id            → pistas de una lista       (requiere login)
 
-Autenticación: si la variable de entorno JUBAL_TOKEN está definida, todas las
-peticiones (excepto /api/health) deben llevar ?token=xxx o la cabecera
-Authorization: Bearer xxx. Si no está definida, el servidor es público.
-
-Importante: JUBAL_TOKEN debe definirse como *secret* en Settings del Space,
-NO en este archivo. Hardcodearlo aquí lo expone públicamente en el código.
+Protección (v3):
+  - Solo usuarios con sesión iniciada en Firebase (proyecto FIREBASE_PROJECT_ID,
+    por defecto "transpositor-pro"). Jubal manda en cada petición la cabecera
+    Authorization: Bearer <ID token de Firebase>. El servidor verifica la firma
+    con las claves públicas de Google: no se guarda ninguna credencial aquí.
+  - Además revisa en Firestore, con el mismo pase del usuario (aplican tus
+    reglas), que la cuenta exista y no esté bloqueada:
+      usuarios/{uid}.bloqueado, usuarios/{uid}/musicflow/perfil.bloqueadoJubal
+      y configuracion/mantenimiento.activo (el root siempre pasa).
+    El resultado se guarda 10 minutos por usuario.
+  - JUBAL_TOKEN (opcional, variable de entorno) sigue sirviendo mientras haces
+    la transición. Cuando todo funcione, bórralo en Render.
+  - Sin la UI de Gradio: antes la página principal traía un buscador que
+    funcionaba SIN token. Ya no existe (y el servidor arranca más rápido).
 
 Licencia: MIT.
 """
 
 import os
 import re
+import threading
 import time
 from typing import Optional
 
-import gradio as gr
+import requests
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
+from google.auth.transport import requests as g_requests
+from google.oauth2 import id_token as g_id_token
 from ytmusicapi import YTMusic
 
 # --- Configuración ---
 PORT = int(os.environ.get("PORT", "7860"))
 HOST = os.environ.get("HOST", "0.0.0.0")
-# Token: leer SOLO de variable de entorno (secret en HF Spaces).
-# Si el valor por defecto está vacío, el servidor es público.
+# Token fijo (transición). Leer SOLO de variable de entorno.
 TOKEN = os.environ.get("JUBAL_TOKEN", "").strip()
+# Proyecto de Firebase cuyos usuarios pueden buscar. No es secreto.
+# Pon FIREBASE_PROJECT_ID="" (vacío) solo para pruebas locales sin login.
+PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "transpositor-pro").strip()
 MAX_RESULTS = min(int(os.environ.get("MAX_RESULTS", "40")), 100)
-VERSION = "2.0.0"
+VERSION = "3.0.0"
 
 # --- Cliente YTMusic (singleton) ---
 _yt = None
@@ -70,7 +65,7 @@ def get_yt() -> YTMusic:
     return _yt
 
 
-# --- App FastAPI propia (dueña; Gradio se monta dentro) ---
+# --- App FastAPI ---
 app = FastAPI(title="Jubal backend", version=VERSION)
 app.add_middleware(
     CORSMiddleware,
@@ -82,22 +77,125 @@ app.add_middleware(
 
 
 # --- Autenticación ---
+_http = requests.Session()
+_g_req = g_requests.Request(session=_http)
+_lock = threading.Lock()
+_pases = {}      # id_token -> (uid, vence_epoch)      (evita verificar la firma en cada búsqueda)
+_permisos = {}   # uid -> (permitido, mensaje, vence_epoch)
+PERMISO_SEG = 600          # 10 min
+PERMISO_ERROR_SEG = 60     # si Firestore no respondió, reintenta al minuto
+FS = "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents/"
+
+
+def _modo_auth() -> str:
+    if PROJECT_ID:
+        return "firebase" + (" + token" if TOKEN else "")
+    return "token" if TOKEN else "desactivada"
+
+
+def _verificar_firebase(pase: str) -> str:
+    """Devuelve el uid si el ID token de Firebase es válido para PROJECT_ID; si no, None."""
+    ahora = time.time()
+    with _lock:
+        c = _pases.get(pase)
+        if c and c[1] > ahora:
+            return c[0]
+    try:
+        claims = g_id_token.verify_firebase_token(
+            pase, _g_req, audience=PROJECT_ID, clock_skew_in_seconds=10
+        )
+    except Exception:
+        return None
+    if not claims or claims.get("iss") != "https://securetoken.google.com/" + PROJECT_ID:
+        return None
+    uid = claims.get("sub") or claims.get("user_id")
+    if not uid:
+        return None
+    with _lock:
+        if len(_pases) > 2000:
+            _pases.clear()
+        _pases[pase] = (uid, float(claims.get("exp", ahora + 300)))
+    return uid
+
+
+def _leer_doc(ruta: str, pase: str):
+    """Lee un documento de Firestore con el pase del usuario. (status, fields)"""
+    r = _http.get(FS.format(PROJECT_ID) + ruta,
+                  headers={"Authorization": "Bearer " + pase}, timeout=6)
+    if r.status_code == 200:
+        return 200, (r.json().get("fields") or {})
+    return r.status_code, {}
+
+
+def _bool(fields, k):
+    return bool((fields.get(k) or {}).get("booleanValue", False))
+
+
+def _texto(fields, k):
+    return str((fields.get(k) or {}).get("stringValue", ""))
+
+
+def _revisar_cuenta(uid: str, pase: str):
+    """(permitido, mensaje). Mismas reglas que Jubal.html al iniciar sesión."""
+    ahora = time.time()
+    with _lock:
+        c = _permisos.get(uid)
+        if c and c[2] > ahora:
+            return c[0], c[1]
+    dura = PERMISO_SEG
+    try:
+        st, u = _leer_doc("usuarios/" + uid, pase)
+        if st == 404:
+            res = (False, "Tu cuenta no tiene acceso a Jubal.")
+        elif st == 200:
+            root = _texto(u, "rol").lower() == "root"
+            if _bool(u, "bloqueado"):
+                res = (False, "Tu cuenta está bloqueada.")
+            elif root:
+                res = (True, "")
+            else:
+                res = (True, "")
+                st2, p = _leer_doc("usuarios/" + uid + "/musicflow/perfil", pase)
+                if st2 == 200 and _bool(p, "bloqueadoJubal"):
+                    res = (False, "Tu acceso a Jubal está suspendido.")
+                else:
+                    st3, m = _leer_doc("configuracion/mantenimiento", pase)
+                    if st3 == 200 and _bool(m, "activo"):
+                        res = (False, "Jubal está en mantenimiento.")
+        else:
+            # Las reglas no dejaron leer (403) u otro problema: el pase ya es válido,
+            # se deja pasar pero se vuelve a intentar pronto.
+            print(f"[auth] Firestore respondió {st} para {uid}; se permite", flush=True)
+            res, dura = (True, ""), PERMISO_ERROR_SEG
+    except Exception as e:
+        print(f"[auth] no se pudo revisar la cuenta {uid}: {e}", flush=True)
+        res, dura = (True, ""), PERMISO_ERROR_SEG
+    with _lock:
+        if len(_permisos) > 2000:
+            _permisos.clear()
+        _permisos[uid] = (res[0], res[1], ahora + dura)
+    return res
+
+
 def check_auth(
     token: Optional[str] = Query(default=None),
     authorization: Optional[str] = Header(default=None),
 ) -> bool:
-    """Dependencia que verifica el token si JUBAL_TOKEN está configurado."""
-    if not TOKEN:
-        return True  # servidor público
-    if token and token == TOKEN:
+    """Deja pasar solo a usuarios logueados (Firebase) o, en transición, al token fijo."""
+    if not PROJECT_ID and not TOKEN:
+        return True  # servidor público (solo pruebas locales)
+    bearer = authorization[7:].strip() if authorization and authorization.startswith("Bearer ") else ""
+    if TOKEN and (token == TOKEN or bearer == TOKEN):
         return True
-    if authorization and authorization.startswith("Bearer "):
-        if authorization[7:] == TOKEN:
-            return True
-    raise HTTPException(
-        status_code=401,
-        detail="Token requerido. Pasa ?token=xxx o Authorization: Bearer xxx.",
-    )
+    if PROJECT_ID and bearer:
+        uid = _verificar_firebase(bearer)
+        if uid:
+            ok, msg = _revisar_cuenta(uid, bearer)
+            if ok:
+                return True
+            raise HTTPException(status_code=403, detail=msg)
+        raise HTTPException(status_code=401, detail="Sesión vencida o inválida. Vuelve a iniciar sesión en Jubal.")
+    raise HTTPException(status_code=401, detail="Inicia sesión en Jubal para buscar.")
 
 
 # --- Utilidades de conversión ---
@@ -125,7 +223,7 @@ def artists_to_str(artists):
     return ", ".join(names)
 
 
-# --- Endpoints FastAPI (en la app propia, NO en demo.app) ---
+# --- Endpoints ---
 @app.get("/api/health")
 def health():
     engine = "sin iniciar"
@@ -139,7 +237,7 @@ def health():
         "service": "jubal-backend",
         "version": VERSION,
         "engine": engine,
-        "auth": "activada" if TOKEN else "desactivada",
+        "auth": _modo_auth(),
         "maxResults": MAX_RESULTS,
         "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
@@ -276,90 +374,22 @@ def get_playlist(playlist_id: str, _: bool = Depends(check_auth)):
     }
 
 
-# --- UI Gradio mínima ---
-def gradio_estado() -> str:
-    """Devuelve el estado del backend para mostrarlo en la UI Gradio."""
-    try:
-        get_yt()
-        auth = "activada" if TOKEN else "desactivada"
-        return (
-            f"✅ Conectado · motor listo · auth {auth} · max {MAX_RESULTS} resultados · "
-            f"versión {VERSION}"
-        )
-    except Exception as e:
-        return f"❌ Error iniciando motor: {e}"
-
-
-def gradio_buscar(q: str, tipo: str) -> str:
-    """Demo funcional de búsqueda (sin usar token en la UI)."""
-    if not q or not q.strip():
-        return "Escribe algo para buscar."
-    try:
-        yt = get_yt()
-        if tipo == "Canciones":
-            raw = yt.search(q, filter="songs", limit=10)
-            lines = []
-            for s in raw:
-                vid = s.get("videoId", "")
-                title = s.get("title", "?")
-                art = artists_to_str(s.get("artists"))
-                dur = s.get("duration", "")
-                lines.append(f"**{title}** — {art} · {dur} · `{vid}`")
-            return "\n\n".join(lines) if lines else "Sin resultados."
-        else:
-            raw = yt.search(q, filter="playlists", limit=10)
-            lines = []
-            for p in raw:
-                bid = p.get("browseId", "").replace("VL", "")
-                title = p.get("title", "?")
-                author = p.get("author", "")
-                lines.append(f"**{title}** — {author} · `{bid}`")
-            return "\n\n".join(lines) if lines else "Sin resultados."
-    except Exception as e:
-        return f"❌ Error: {e}"
-
-
-with gr.Blocks(title="Jubal backend") as demo:
-    gr.Markdown("# 🎵 Jubal backend")
-    gr.Markdown(
-        "Backend de búsqueda en YouTube Music vía `ytmusicapi` (MIT). "
-        "Sin claves de Google ni cuotas."
-    )
-    estado_box = gr.Textbox(value=gradio_estado(), label="Estado del servidor", interactive=False)
-    gr.Button("🔄 Actualizar estado").click(fn=gradio_estado, outputs=estado_box)
-
-    gr.Markdown("### Prueba rápida (sin tocar Jubal.html)")
-    q_in = gr.Textbox(label="Buscar", placeholder="hillsong, olor fragante, etc.")
-    tipo_in = gr.Radio(["Canciones", "Listas"], value="Canciones", label="Tipo")
-    out = gr.Markdown()
-    gr.Button("🔍 Buscar").click(fn=gradio_buscar, inputs=[q_in, tipo_in], outputs=out)
-
-    gr.Markdown(
-        """
-### Endpoints (los que usa Jubal.html)
-- `GET /api/health` — estado (público)
-- `GET /api/search?q=...` — canciones (token)
-- `GET /api/search-playlists?q=...` — listas (token)
-- `GET /api/playlist/:id` — pistas de una lista (token)
-
-Si `JUBAL_TOKEN` está definido como *secret* en Settings, las peticiones
-deben llevar `?token=xxx` o la cabecera `Authorization: Bearer xxx`.
-"""
+# --- Página de estado (sin buscador: buscar requiere sesión) ---
+@app.get("/", response_class=HTMLResponse)
+def inicio():
+    return (
+        "<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Jubal backend</title><body style='font-family:system-ui;background:#111;color:#eee;padding:24px'>"
+        f"<h2>🎵 Jubal backend</h2><p>Versión {VERSION} · funcionando.</p>"
+        "<p style='color:#999'>La búsqueda solo está disponible desde Jubal con sesión iniciada.</p></body>"
     )
 
-# --- Montar Gradio en la raíz, FastAPI sigue sirviendo /api/* ---
-app = gr.mount_gradio_app(app, demo, path="/")
 
-
-# --- Arrancar uvicorn (patrón canónico, sin threads ni Event) ---
-# Con SDK docker, el Dockerfile ejecuta `uvicorn app:app --port 7860` y la
-# variable `app` de este módulo ya tiene Gradio montado. El bloque __main__
-# solo se usa para ejecutar `python app.py` en local.
 if __name__ == "__main__":
     print("=" * 42, flush=True)
-    print("  Jubal backend (Python · FastAPI + Gradio)", flush=True)
+    print("  Jubal backend (Python · FastAPI)", flush=True)
     print(f"  Escuchando en http://{HOST if HOST != '0.0.0.0' else 'localhost'}:{PORT}", flush=True)
-    print(f"  Auth: {'activada' if TOKEN else 'desactivada'}", flush=True)
+    print(f"  Auth: {_modo_auth()}", flush=True)
     print(f"  Max resultados: {MAX_RESULTS}", flush=True)
     print("=" * 42, flush=True)
     uvicorn.run(app, host=HOST, port=PORT, log_level="info")

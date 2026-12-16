@@ -1,9 +1,9 @@
-# Dependencias para Jubal backend (Hugging Face Spaces, SDK docker)
-# Con Docker SDK controlamos las versiones — no hay Dockerfile de HF que fuerce
-# gradio 5.0.0. Usamos una versión reciente de Gradio con soporte para
-# gr.mount_gradio_app y rutas FastAPI personalizadas.
+# Dependencias para Jubal backend (Render / Hugging Face Spaces docker)
+# v3: sin Gradio (la página principal ya no trae buscador público) y con
+# google-auth para verificar el inicio de sesión de Firebase de cada usuario.
 
 ytmusicapi>=1.12.0
 fastapi>=0.115.0
 uvicorn[standard]>=0.30.0
-gradio>=5.50.0
+google-auth>=2.30.0
+requests>=2.31.0

@@ -10,8 +10,9 @@
 # Notas:
 # - Render inyecta automáticamente la variable PORT (normalmente 10000).
 #   app.py la lee con os.environ.get("PORT", "7860").
-# - JUBAL_TOKEN se define como Environment Variable (NO es un Dockerfile secret):
-#   Render → Dashboard → tu servicio → Environment → Add → JUBAL_TOKEN = <tu token>.
+# - v3: solo usuarios con sesión de Firebase (transpositor-pro) pueden buscar.
+# - JUBAL_TOKEN (opcional) solo para la transición; luego bórralo en
+#   Render → tu servicio → Environment.
 # - El plan "free" se duerme; la primera petición tras idle tarda ~30s en despertar.
 
 services:
@@ -33,6 +34,10 @@ services:
       # Déjalo vacío aquí y créalo desde el dashboard (Environment → Add).
       - key: JUBAL_TOKEN
         sync: false
+      # Proyecto de Firebase cuyos usuarios logueados pueden buscar (no es secreto).
+      # app.py ya usa "transpositor-pro" si no la defines.
+      - key: FIREBASE_PROJECT_ID
+        value: "transpositor-pro"
       - key: PYTHON_VERSION
         value: "3.12.0"
       # Opcional: limitar resultados por búsqueda (por defecto 40)
