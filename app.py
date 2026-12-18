@@ -38,6 +38,12 @@ Límites e interruptor (v3.1, dic-2026):
     El root siempre pasa (para poder probar).
   - SERVIDOR (variable de entorno): "principal" (Render) o "respaldo" (Cloud Run).
 
+v3.2: el root lo controla todo desde Jubal (⚙️ del buscador), sin tocar código ni variables:
+  configuracion/musicflow
+    buscador_principal_apagado / buscador_respaldo_apagado   → apaga solo ese servidor
+    buscador_limites_principal / buscador_limites_respaldo     → { rafaga, ventanaMin, dia, totalDia }
+  (si no están, se usan las variables de entorno LIMITE_*). Se aplican en ~1 minuto.
+
 Licencia: MIT.
 """
 
@@ -79,7 +85,7 @@ LIMITE_RAFAGA = _ent("LIMITE_RAFAGA", 30)          # búsquedas por usuario…
 LIMITE_VENTANA_MIN = max(1, _ent("LIMITE_VENTANA_MIN", 10))   # …cada tantos minutos
 LIMITE_DIA = _ent("LIMITE_DIA", 200)               # por usuario al día
 LIMITE_TOTAL_DIA = _ent("LIMITE_TOTAL_DIA", 1500)  # todo el servidor al día (0 = sin tope)
-VERSION = "3.1.0"
+VERSION = "3.2.0"
 
 # --- Cliente YTMusic (singleton) ---
 _yt = None
@@ -112,7 +118,8 @@ _permisos = {}   # uid -> (permitido, mensaje, vence_epoch, es_root)
 _rafaga = {}     # uid -> [epoch, …] dentro de la ventana
 _diario = {}     # (uid, día) -> n
 _total = {"dia": "", "n": 0}
-_interruptor = {"vence": 0.0, "apagado": False, "resp_apagado": False}
+_interruptor = {"vence": 0.0, "apagado": False, "resp_apagado": False, "prin_apagado": False}
+_lim = {"rafaga": LIMITE_RAFAGA, "ventanaMin": LIMITE_VENTANA_MIN, "dia": LIMITE_DIA, "totalDia": LIMITE_TOTAL_DIA}
 INTERRUPTOR_SEG = 60
 PERMISO_SEG = 600          # 10 min
 PERMISO_ERROR_SEG = 60     # si Firestore no respondió, reintenta al minuto
@@ -215,47 +222,79 @@ def _dia() -> str:
     return time.strftime("%Y-%m-%d", time.gmtime(time.time() - 6 * 3600))
 
 
+def _num(v):
+    """Número de un valor de Firestore REST (integerValue / doubleValue / stringValue)."""
+    if not isinstance(v, dict):
+        return None
+    for k in ("integerValue", "doubleValue", "stringValue"):
+        if k in v:
+            try:
+                return max(0, int(float(v[k])))
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _limites_de(c):
+    """Límites de ESTE servidor desde configuracion/musicflow (los que falten, de las variables)."""
+    m = ((c.get("buscador_limites_" + SERVIDOR) or {}).get("mapValue") or {}).get("fields") or {}
+    base = {"rafaga": LIMITE_RAFAGA, "ventanaMin": LIMITE_VENTANA_MIN, "dia": LIMITE_DIA, "totalDia": LIMITE_TOTAL_DIA}
+    for k in base:
+        n = _num(m.get(k))
+        if n is not None:
+            base[k] = n
+    base["ventanaMin"] = max(1, base["ventanaMin"])
+    return base
+
+
 def _revisar_interruptor(pase: str):
-    """(apagado, mensaje) según configuracion/musicflow. Se lee como mucho 1 vez por minuto."""
+    """(apagado, mensaje) según configuracion/musicflow. Se lee como mucho 1 vez por minuto
+    (y de paso se toman los límites de este servidor)."""
     ahora = time.time()
     with _lock:
         if _interruptor["vence"] > ahora:
-            ap, rap = _interruptor["apagado"], _interruptor["resp_apagado"]
-            return _msg_interruptor(ap, rap)
-    ap = rap = False
+            return _msg_interruptor(_interruptor["apagado"], _interruptor["resp_apagado"], _interruptor["prin_apagado"])
+    ap = rap = pap = False
+    lim = None
     try:
         st, c = _leer_doc("configuracion/musicflow", pase)
         if st == 200:
-            ap, rap = _bool(c, "buscador_apagado"), _bool(c, "buscador_respaldo_apagado")
+            ap, rap, pap = _bool(c, "buscador_apagado"), _bool(c, "buscador_respaldo_apagado"), _bool(c, "buscador_principal_apagado")
+            lim = _limites_de(c)
     except Exception as e:
         print(f"[interruptor] no se pudo leer: {e}", flush=True)
     with _lock:
-        _interruptor.update(vence=ahora + INTERRUPTOR_SEG, apagado=ap, resp_apagado=rap)
-    return _msg_interruptor(ap, rap)
+        _interruptor.update(vence=ahora + INTERRUPTOR_SEG, apagado=ap, resp_apagado=rap, prin_apagado=pap)
+        if lim:
+            _lim.update(lim)
+    return _msg_interruptor(ap, rap, pap)
 
 
-def _msg_interruptor(ap: bool, rap: bool):
+def _msg_interruptor(ap: bool, rap: bool, pap: bool = False):
     if ap:
         return True, "El administrador pausó el buscador por un momento. Intenta más tarde."
     if rap and SERVIDOR == "respaldo":
         return True, "El servidor de respaldo está pausado por el administrador."
+    if pap and SERVIDOR == "principal":
+        return True, "El servidor principal está pausado por el administrador."
     return False, ""
 
 
 def _contar(uid: str):
     """Cuenta una búsqueda. Devuelve un mensaje si pasó algún límite (y entonces no la cuenta)."""
     ahora, dia = time.time(), _dia()
-    ventana = LIMITE_VENTANA_MIN * 60
     with _lock:
+        L = dict(_lim)
+        ventana = L["ventanaMin"] * 60
         if _total["dia"] != dia:
             _total.update(dia=dia, n=0)
             _diario.clear()
-        if LIMITE_TOTAL_DIA and _total["n"] >= LIMITE_TOTAL_DIA:
+        if L["totalDia"] and _total["n"] >= L["totalDia"]:
             return "El buscador llegó a su límite de hoy. Vuelve a intentar mañana."
-        if LIMITE_DIA and _diario.get((uid, dia), 0) >= LIMITE_DIA:
-            return f"Llegaste al límite de {LIMITE_DIA} búsquedas de hoy. Vuelve a intentar mañana."
+        if L["dia"] and _diario.get((uid, dia), 0) >= L["dia"]:
+            return f"Llegaste al límite de {L['dia']} búsquedas de hoy. Vuelve a intentar mañana."
         r = [t for t in _rafaga.get(uid, []) if ahora - t < ventana]
-        if LIMITE_RAFAGA and len(r) >= LIMITE_RAFAGA:
+        if L["rafaga"] and len(r) >= L["rafaga"]:
             espera = max(1, int((ventana - (ahora - r[0])) // 60) + 1)
             _rafaga[uid] = r
             return f"Hiciste muchas búsquedas seguidas. Espera unos {espera} minuto(s) y vuelve a intentar."
@@ -340,7 +379,7 @@ def health():
         "auth": _modo_auth(),
         "maxResults": MAX_RESULTS,
         "servidor": SERVIDOR,
-        "limites": {"rafaga": LIMITE_RAFAGA, "ventanaMin": LIMITE_VENTANA_MIN, "dia": LIMITE_DIA, "totalDia": LIMITE_TOTAL_DIA},
+        "limites": dict(_lim),
         "hoy": _total["n"] if _total["dia"] == _dia() else 0,
         "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
