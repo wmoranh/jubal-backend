@@ -25,6 +25,19 @@ Protección (v3):
   - Sin la UI de Gradio: antes la página principal traía un buscador que
     funcionaba SIN token. Ya no existe (y el servidor arranca más rápido).
 
+Límites e interruptor (v3.1, dic-2026):
+  - Por usuario: LIMITE_RAFAGA búsquedas cada LIMITE_VENTANA_MIN minutos (30 / 10) y
+    LIMITE_DIA al día (200). Total del servidor: LIMITE_TOTAL_DIA al día (1500).
+    Pasado el límite responde 429 con un mensaje. El root no tiene límite.
+    Abrir una lista cuenta como una búsqueda; /api/health no cuenta.
+    Los contadores viven en memoria (se reinician si el servidor se apaga): son un freno,
+    el tope de dinero lo pone Google Cloud (límite de inversión) / Render gratis.
+  - Interruptor del root en Firestore configuracion/musicflow (se revisa cada minuto):
+      buscador_apagado: true            → este servidor y el otro dejan de buscar (423)
+      buscador_respaldo_apagado: true   → solo el servidor con SERVIDOR=respaldo
+    El root siempre pasa (para poder probar).
+  - SERVIDOR (variable de entorno): "principal" (Render) o "respaldo" (Cloud Run).
+
 Licencia: MIT.
 """
 
@@ -52,7 +65,21 @@ TOKEN = os.environ.get("JUBAL_TOKEN", "").strip()
 # Pon FIREBASE_PROJECT_ID="" (vacío) solo para pruebas locales sin login.
 PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "transpositor-pro").strip()
 MAX_RESULTS = min(int(os.environ.get("MAX_RESULTS", "40")), 100)
-VERSION = "3.0.0"
+SERVIDOR = os.environ.get("SERVIDOR", "principal").strip().lower()      # principal | respaldo
+
+
+def _ent(nombre, defecto):
+    try:
+        return max(0, int(os.environ.get(nombre, str(defecto))))
+    except ValueError:
+        return defecto
+
+
+LIMITE_RAFAGA = _ent("LIMITE_RAFAGA", 30)          # búsquedas por usuario…
+LIMITE_VENTANA_MIN = max(1, _ent("LIMITE_VENTANA_MIN", 10))   # …cada tantos minutos
+LIMITE_DIA = _ent("LIMITE_DIA", 200)               # por usuario al día
+LIMITE_TOTAL_DIA = _ent("LIMITE_TOTAL_DIA", 1500)  # todo el servidor al día (0 = sin tope)
+VERSION = "3.1.0"
 
 # --- Cliente YTMusic (singleton) ---
 _yt = None
@@ -81,7 +108,12 @@ _http = requests.Session()
 _g_req = g_requests.Request(session=_http)
 _lock = threading.Lock()
 _pases = {}      # id_token -> (uid, vence_epoch)      (evita verificar la firma en cada búsqueda)
-_permisos = {}   # uid -> (permitido, mensaje, vence_epoch)
+_permisos = {}   # uid -> (permitido, mensaje, vence_epoch, es_root)
+_rafaga = {}     # uid -> [epoch, …] dentro de la ventana
+_diario = {}     # (uid, día) -> n
+_total = {"dia": "", "n": 0}
+_interruptor = {"vence": 0.0, "apagado": False, "resp_apagado": False}
+INTERRUPTOR_SEG = 60
 PERMISO_SEG = 600          # 10 min
 PERMISO_ERROR_SEG = 60     # si Firestore no respondió, reintenta al minuto
 FS = "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents/"
@@ -136,19 +168,20 @@ def _texto(fields, k):
 
 
 def _revisar_cuenta(uid: str, pase: str):
-    """(permitido, mensaje). Mismas reglas que Jubal.html al iniciar sesión."""
+    """(permitido, mensaje, es_root). Mismas reglas que Jubal.html al iniciar sesión."""
     ahora = time.time()
     with _lock:
         c = _permisos.get(uid)
         if c and c[2] > ahora:
-            return c[0], c[1]
+            return c[0], c[1], c[3]
     dura = PERMISO_SEG
+    root = False
     try:
         st, u = _leer_doc("usuarios/" + uid, pase)
         if st == 404:
             res = (False, "Tu cuenta no tiene acceso a Jubal.")
         elif st == 200:
-            root = _texto(u, "rol").lower() == "root"
+            root = _texto(u, "rol").lower().strip() == "root"
             if _bool(u, "bloqueado"):
                 res = (False, "Tu cuenta está bloqueada.")
             elif root:
@@ -173,8 +206,67 @@ def _revisar_cuenta(uid: str, pase: str):
     with _lock:
         if len(_permisos) > 2000:
             _permisos.clear()
-        _permisos[uid] = (res[0], res[1], ahora + dura)
-    return res
+        _permisos[uid] = (res[0], res[1], ahora + dura, root)
+    return res[0], res[1], root
+
+
+def _dia() -> str:
+    """Día en hora de El Salvador (UTC-6), para que el contador diario cambie a medianoche de allá."""
+    return time.strftime("%Y-%m-%d", time.gmtime(time.time() - 6 * 3600))
+
+
+def _revisar_interruptor(pase: str):
+    """(apagado, mensaje) según configuracion/musicflow. Se lee como mucho 1 vez por minuto."""
+    ahora = time.time()
+    with _lock:
+        if _interruptor["vence"] > ahora:
+            ap, rap = _interruptor["apagado"], _interruptor["resp_apagado"]
+            return _msg_interruptor(ap, rap)
+    ap = rap = False
+    try:
+        st, c = _leer_doc("configuracion/musicflow", pase)
+        if st == 200:
+            ap, rap = _bool(c, "buscador_apagado"), _bool(c, "buscador_respaldo_apagado")
+    except Exception as e:
+        print(f"[interruptor] no se pudo leer: {e}", flush=True)
+    with _lock:
+        _interruptor.update(vence=ahora + INTERRUPTOR_SEG, apagado=ap, resp_apagado=rap)
+    return _msg_interruptor(ap, rap)
+
+
+def _msg_interruptor(ap: bool, rap: bool):
+    if ap:
+        return True, "El administrador pausó el buscador por un momento. Intenta más tarde."
+    if rap and SERVIDOR == "respaldo":
+        return True, "El servidor de respaldo está pausado por el administrador."
+    return False, ""
+
+
+def _contar(uid: str):
+    """Cuenta una búsqueda. Devuelve un mensaje si pasó algún límite (y entonces no la cuenta)."""
+    ahora, dia = time.time(), _dia()
+    ventana = LIMITE_VENTANA_MIN * 60
+    with _lock:
+        if _total["dia"] != dia:
+            _total.update(dia=dia, n=0)
+            _diario.clear()
+        if LIMITE_TOTAL_DIA and _total["n"] >= LIMITE_TOTAL_DIA:
+            return "El buscador llegó a su límite de hoy. Vuelve a intentar mañana."
+        if LIMITE_DIA and _diario.get((uid, dia), 0) >= LIMITE_DIA:
+            return f"Llegaste al límite de {LIMITE_DIA} búsquedas de hoy. Vuelve a intentar mañana."
+        r = [t for t in _rafaga.get(uid, []) if ahora - t < ventana]
+        if LIMITE_RAFAGA and len(r) >= LIMITE_RAFAGA:
+            espera = max(1, int((ventana - (ahora - r[0])) // 60) + 1)
+            _rafaga[uid] = r
+            return f"Hiciste muchas búsquedas seguidas. Espera unos {espera} minuto(s) y vuelve a intentar."
+        r.append(ahora)
+        _rafaga[uid] = r
+        _diario[(uid, dia)] = _diario.get((uid, dia), 0) + 1
+        _total["n"] += 1
+        if len(_rafaga) > 5000:
+            for k in [k for k, v in _rafaga.items() if not v or ahora - v[-1] >= ventana]:
+                _rafaga.pop(k, None)
+    return ""
 
 
 def check_auth(
@@ -190,10 +282,18 @@ def check_auth(
     if PROJECT_ID and bearer:
         uid = _verificar_firebase(bearer)
         if uid:
-            ok, msg = _revisar_cuenta(uid, bearer)
-            if ok:
+            ok, msg, root = _revisar_cuenta(uid, bearer)
+            if not ok:
+                raise HTTPException(status_code=403, detail=msg)
+            if root:
                 return True
-            raise HTTPException(status_code=403, detail=msg)
+            apagado, msg = _revisar_interruptor(bearer)
+            if apagado:
+                raise HTTPException(status_code=423, detail=msg)
+            msg = _contar(uid)
+            if msg:
+                raise HTTPException(status_code=429, detail=msg)
+            return True
         raise HTTPException(status_code=401, detail="Sesión vencida o inválida. Vuelve a iniciar sesión en Jubal.")
     raise HTTPException(status_code=401, detail="Inicia sesión en Jubal para buscar.")
 
@@ -239,6 +339,9 @@ def health():
         "engine": engine,
         "auth": _modo_auth(),
         "maxResults": MAX_RESULTS,
+        "servidor": SERVIDOR,
+        "limites": {"rafaga": LIMITE_RAFAGA, "ventanaMin": LIMITE_VENTANA_MIN, "dia": LIMITE_DIA, "totalDia": LIMITE_TOTAL_DIA},
+        "hoy": _total["n"] if _total["dia"] == _dia() else 0,
         "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 
